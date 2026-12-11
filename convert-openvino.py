@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 import torch
-from openvino import Core, Type
+from openvino import Core, Type, save_model
 from optimum.commands.optimum_cli import main as optimum_cli
 from optimum.exporters.openvino import model_patcher
 from transformers.core_model_loading import Concatenate
@@ -143,10 +143,59 @@ def verify_int4(directory):
         raise RuntimeError(f"No INT4 weights found in {model_path}")
 
 
+def export_packed_text(source, staging, vision):
+    from optimum.exporters.openvino.__main__ import main_export
+    from optimum.exporters.openvino.model_configs import Qwen4MoeOpenVINOConfig
+    from optimum.intel.openvino.configuration import OVConfig, OVWeightQuantizationConfig
+    from optimum.intel.openvino.quantization import _int8_embedding_table_quantization, _weight_only_quantization
+
+    parts = ("language", "text_embeddings", "ngram_embeddings")
+    Qwen4MoeOpenVINOConfig.SUPPORTED_BEHAVIORS = list(parts)
+    quantization = OVWeightQuantizationConfig(bits=4, sym=False, ratio=1.0, group_size=128, all_layers=True)
+    raw = staging / "uncompressed"
+    if not (raw / "export-complete").is_file():
+        main_export(
+            str(source), raw, task="image-text-to-text", local_files_only=True,
+            convert_tokenizer=True, ov_config=OVConfig(quantization_config=quantization),
+        )
+        (raw / "export-complete").touch()
+
+    core = Core()
+    for part in parts:
+        filename = f"openvino_{part}_model.xml"
+        if (staging / filename).is_file() and (staging / filename).with_suffix(".bin").is_file():
+            continue
+        print(f"Compressing {part}", flush=True)
+        model = core.read_model(raw / filename)
+        if part == "language":
+            _weight_only_quantization(model, quantization)
+        else:
+            _int8_embedding_table_quantization(model)
+        temp = staging / f"{part}.partial.xml"
+        save_model(model, temp, compress_to_fp16=False)
+        del model
+        temp.with_suffix(".bin").replace((staging / filename).with_suffix(".bin"))
+        temp.replace(staging / filename)
+        gc.collect()
+
+    for name in ("config.json", "generation_config.json", "chat_template.jinja",
+                 "openvino_tokenizer.xml", "openvino_tokenizer.bin",
+                 "openvino_detokenizer.xml", "openvino_detokenizer.bin"):
+        origin = source if name == "chat_template.jinja" else raw
+        shutil.copyfile(origin / name, staging / name)
+    for part in ("vision_embeddings", "vision_embeddings_merger", "vision_embeddings_pos"):
+        for extension in ("xml", "bin"):
+            name = f"openvino_{part}_model.{extension}"
+            shutil.copyfile(vision / name, staging / name)
+    for name in ("preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json"):
+        shutil.copyfile(vision / name, staging / name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path("models/qwen4-source"))
     parser.add_argument("--output", type=Path, default=Path("models/Qwen4-35B-A3B-INT4-OV"))
+    parser.add_argument("--vision-ir", type=Path, help="Use these vision components with a restored text checkpoint")
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"Output already exists: {args.output}")
@@ -159,20 +208,28 @@ def main():
     read_checkpoint_from_disk(args.source.resolve())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     staging = args.output.with_name(args.output.name + ".partial")
-    if staging.exists():
+    if staging.exists() and args.vision_ir is None:
         parser.error(f"Move the previous partial export aside: {staging}")
     scratch = Path(tempfile.mkdtemp(prefix=".qwen4-weights-", dir=staging.parent)).resolve()
     stage_large_weights(scratch)
 
-    # Use the exporter's per-component quantization, including INT8 for the PLE table.
-    sys.argv = [
-        "optimum-cli", "export", "openvino", "--model", str(args.source),
-        "--task", "image-text-to-text", "--weight-format", "int4",
-        "--ratio", "1.0", "--group-size", "128", str(staging),
-    ]
     try:
-        optimum_cli()
+        if args.vision_ir is not None:
+            export_packed_text(args.source, staging, args.vision_ir)
+        else:
+            # Use the exporter's per-component quantization, including INT8 for the PLE table.
+            sys.argv = [
+                "optimum-cli", "export", "openvino", "--model", str(args.source),
+                "--task", "image-text-to-text", "--weight-format", "int4",
+                "--ratio", "1.0", "--group-size", "128", str(staging),
+            ]
+            optimum_cli()
         verify_int4(staging)
+        if args.vision_ir is not None:
+            raw = staging / "uncompressed"
+            if raw.resolve().parent != staging.resolve():
+                raise RuntimeError(f"Unexpected uncompressed output location: {raw}")
+            shutil.rmtree(raw)
         staging.rename(args.output)
         print(f"OpenVINO INT4 IR saved to {args.output.resolve()}")
     finally:

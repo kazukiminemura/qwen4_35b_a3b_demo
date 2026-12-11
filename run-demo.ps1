@@ -11,7 +11,10 @@ param(
     [string]$Model = 'mobile',
 
     [ValidateSet('stock', 'fast')]
-    [string]$RouterMode = 'stock'
+    [string]$RouterMode = 'stock',
+
+    [ValidateSet('GPU', 'CPU')]
+    [string]$Device = 'GPU'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +26,9 @@ if ($ModelPath) {
 }
 if ($Model -ne 'mobile' -and $PSBoundParameters.ContainsKey('RouterMode')) {
     throw '-RouterMode is for the mobile split model.'
+}
+if ($Model -ne 'openvino' -and $PSBoundParameters.ContainsKey('Device')) {
+    throw '-Device is for the OpenVINO GenAI model.'
 }
 if ($Model -ne 'openvino') {
     $runtime = Join-Path $PSScriptRoot '.runtime'
@@ -52,23 +58,52 @@ if ($Model -ne 'openvino') {
     exit $LASTEXITCODE
 }
 
-if (-not $ModelPath) { $ModelPath = Join-Path $PSScriptRoot 'models/Qwen4-35B-A3B-INT4-OV' }
-$python = Join-Path $PSScriptRoot '.runtime/ov-export-env/Scripts/python.exe'
-if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    throw 'The OpenVINO environment is missing. Run prepare-openvino.ps1 first.'
+if (-not $ModelPath) {
+    $converted = Join-Path $PSScriptRoot 'models/Qwen4-35B-A3B-LookAtMyQuant-14.0GB-OV'
+    if (Test-Path -LiteralPath (Join-Path $converted 'openvino_language_model.xml') -PathType Leaf) {
+        $ModelPath = $converted
+    } else {
+        $ModelPath = Join-Path $PSScriptRoot 'models/Qwen4-35B-A3B-INT4-OV'
+    }
 }
-
 if (-not (Test-Path -LiteralPath $ModelPath -PathType Container)) {
-    throw "The converted Qwen4 OpenVINO IR directory is missing: $ModelPath"
+    throw "The Qwen4 OpenVINO model directory is missing: $ModelPath. See README.md for download instructions."
 }
-$model = Get-Item -LiteralPath $ModelPath
-if (-not (Test-Path -LiteralPath (Join-Path $model.FullName 'openvino_language_model.xml') -PathType Leaf)) {
-    throw 'Expected a converted Qwen4 OpenVINO IR directory.'
+$modelDirectory = (Get-Item -LiteralPath $ModelPath).FullName
+if ((Test-Path -LiteralPath (Join-Path $modelDirectory 'layer_00_packed.safetensors') -PathType Leaf) -and
+    -not (Test-Path -LiteralPath (Join-Path $modelDirectory 'openvino_language_model.xml') -PathType Leaf)) {
+    throw 'This LookAtMyQuant checkpoint uses packed weights. OpenVINO GenAI requires the Qwen4 OpenVINO IR.'
+}
+foreach ($component in @('language_model', 'text_embeddings_model', 'ngram_embeddings_model', 'tokenizer', 'detokenizer')) {
+    foreach ($extension in @('xml', 'bin')) {
+        $file = "openvino_${component}.$extension"
+        if (-not (Test-Path -LiteralPath (Join-Path $modelDirectory $file) -PathType Leaf)) {
+            throw "The OpenVINO GenAI model is incomplete: missing $file in $modelDirectory."
+        }
+    }
 }
 
-$env:HF_HUB_OFFLINE = '1'
-$env:PYTHONUTF8 = '1'
-$arguments = @((Join-Path $PSScriptRoot 'openvino_chat.py'), '--model', $model.FullName, '--port', $Port)
+$environment = Join-Path $PSScriptRoot '.runtime/ov-genai-env'
+$python = Join-Path $environment 'Scripts/python.exe'
+$ready = Join-Path $environment 'ready-20261210'
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    uv venv --python 3.12 $environment
+    if ($LASTEXITCODE) { throw 'Could not create the OpenVINO GenAI environment.' }
+}
+if (-not (Test-Path -LiteralPath $ready -PathType Leaf)) {
+    $nightly = 'https://storage.openvinotoolkit.org/wheels/nightly'
+    $packages = @(
+        "$nightly/openvino/openvino-2027.0.0.dev20261210-24297-cp312-cp312-win_amd64.whl",
+        "$nightly/openvino-tokenizers/openvino_tokenizers-2027.0.0.0.dev20261210-py3-none-win_amd64.whl",
+        "$nightly/openvino-genai/openvino_genai-2027.0.0.0.dev20261210-3005-cp312-cp312-win_amd64.whl"
+    )
+    uv pip install --python $python @packages
+    if ($LASTEXITCODE) { throw 'Could not install the OpenVINO GenAI nightly packages.' }
+    New-Item -ItemType File -Path $ready -Force | Out-Null
+}
+
+$arguments = @('-X', 'utf8', '-u', (Join-Path $PSScriptRoot 'openvino_chat.py'),
+    '--model', $modelDirectory, '--device', $Device.ToUpperInvariant(), '--port', $Port)
 if ($Check) { $arguments += '--check' }
 & $python @arguments
 exit $LASTEXITCODE

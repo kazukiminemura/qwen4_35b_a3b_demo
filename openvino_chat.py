@@ -1,14 +1,14 @@
-"""Local text chat for the Qwen4 OpenVINO IR."""
+"""Local text chat for the Qwen4 OpenVINO IR using OpenVINO GenAI."""
 
 import argparse
 import json
-import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Thread
+from queue import SimpleQueue
+from threading import Event, Lock, Thread
 
-from optimum.intel import OVModelForVisualCausalLM
-from transformers import AutoProcessor, TextIteratorStreamer
+from openvino import Core
+from openvino_genai import ChatHistory, VLMPipeline
 
 
 MODEL_ID = "Qwen4-35B-A3B-INT4-OV"
@@ -17,12 +17,9 @@ CONTEXT_SIZE = 2048
 
 
 class ChatModel:
-    def __init__(self, directory):
-        self.processor = AutoProcessor.from_pretrained(directory, local_files_only=True)
-        self.model = OVModelForVisualCausalLM.from_pretrained(
-            directory, device="GPU", compile=False, local_files_only=True
-        )
-        # The stateful OpenVINO model has one inference request and one chat cache.
+    def __init__(self, directory, device):
+        self.pipeline = VLMPipeline(directory, device)
+        self.tokenizer = self.pipeline.get_tokenizer()
         self.lock = Lock()
 
     def generate(self, payload):
@@ -43,33 +40,40 @@ class ChatModel:
         max_tokens = payload.get("max_tokens", 256)
         if type(max_tokens) is not int or not 1 <= max_tokens <= 512:
             raise ValueError("max_tokens must be between 1 and 512")
-        inputs = self.processor.apply_chat_template(
-            [{"role": item["role"], "content": [{"type": "text", "text": item["content"]}]} for item in messages],
-            add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt",
-            enable_thinking=False,
-        )
-        if inputs["input_ids"].shape[-1] + max_tokens > CONTEXT_SIZE:
-            raise ValueError(f"Prompt and reply must fit within {CONTEXT_SIZE} tokens")
+        history = ChatHistory([{"role": item["role"], "content": item["content"]} for item in messages])
+        history.set_extra_context({"enable_thinking": False})
+        chunks = SimpleQueue()
+        cancelled = Event()
 
-        streamer = TextIteratorStreamer(self.processor.tokenizer, skip_prompt=True, skip_special_tokens=True)
-        failures = []
+        def stream(text):
+            if text:
+                chunks.put(text)
+            return cancelled.is_set()
 
         def run():
             try:
-                self.model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False, streamer=streamer)
+                self.pipeline.generate(history, max_new_tokens=max_tokens, do_sample=False, streamer=stream)
             except Exception as exc:
-                failures.append(exc)
-                streamer.end()
+                chunks.put(exc)
+            finally:
+                chunks.put(None)
 
         with self.lock:
+            prompt = self.tokenizer.apply_chat_template(history, add_generation_prompt=True)
+            tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
+            if tokens.input_ids.shape[-1] + max_tokens > CONTEXT_SIZE:
+                raise ValueError(f"Prompt and reply must fit within {CONTEXT_SIZE} tokens")
+
             worker = Thread(target=run)
             worker.start()
             try:
-                yield from streamer
+                while (chunk := chunks.get()) is not None:
+                    if isinstance(chunk, Exception):
+                        raise chunk
+                    yield chunk
             finally:
+                cancelled.set()
                 worker.join()
-            if failures:
-                raise failures[0]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -147,11 +151,13 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--device", choices=("GPU", "CPU"), default="GPU")
     parser.add_argument("--port", type=int, default=8080, choices=range(1, 65536), metavar="1-65535")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    model = ChatModel(args.model)
+    device_name = Core().get_property(args.device, "FULL_DEVICE_NAME")
+    print(f"Loading Qwen4 with OpenVINO GenAI on {device_name}...", flush=True)
+    model = ChatModel(args.model, args.device)
     if args.check:
         answer = "".join(model.generate({
             "messages": [{"role": "user", "content": "日本の首都を一言で答えてください。"}],
@@ -160,10 +166,6 @@ def main():
         print(answer)
         if "東京" not in answer:
             raise RuntimeError("The Japanese test question did not return Tokyo")
-        language = model.model.language_model.request.get_compiled_model()
-        ngram = model.model.ngram_embeddings.request
-        print("OpenVINO language model:", language.get_property("EXECUTION_DEVICES"))
-        print("OpenVINO n-gram embeddings:", ngram.get_property("EXECUTION_DEVICES"))
         return
 
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
